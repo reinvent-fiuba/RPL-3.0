@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+from fastapi import HTTPException, status
+
 from rpl_activities.src.deps import tar_utils
 from rpl_activities.src.dtos.activity_dtos import (
     ActivityCreationRequestDTO,
@@ -89,10 +91,17 @@ class ActivitiesRepository(BaseRepository):
                 )
             )
             .scalars()
-            .one_or_none()
+            .first()
         )
 
     # ====================== MANAGING ====================== #
+
+    def lock(self, activity: Activity) -> None:
+        """Other requests that lock it wait until the next commit or rollback, and what is read from now on
+        includes what the previous one saved."""
+        activity_id = activity.id
+        self.db_session.commit()
+        self.db_session.execute(sa.select(Activity.id).where(Activity.id == activity_id).with_for_update())
 
     def delete_activity(self, activity: Activity):
         activity.deleted = True
@@ -100,11 +109,21 @@ class ActivitiesRepository(BaseRepository):
         self.db_session.commit()
 
     def create_activity(self, course_id: int, new_activity_data: ActivityCreationRequestDTO) -> Activity:
-        existing_activity = self.get_activity_by_course_id_category_id_and_name(
-            course_id, new_activity_data.category_id, new_activity_data.name
+        # A double click: the second request waits here for the first one. The commit is needed: in MySQL, a
+        # transaction that has already read something would not see the activity that the first one saved.
+        self.db_session.commit()
+        self.db_session.execute(
+            sa.select(ActivityCategory.id)
+            .where(ActivityCategory.id == new_activity_data.category_id)
+            .with_for_update()
         )
-        if existing_activity:
-            return existing_activity
+        if self.get_activity_by_course_id_category_id_and_name(
+            course_id, new_activity_data.category_id, new_activity_data.name
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Activity already exists with this name in this category",
+            )
 
         compressed_rplfile_bytes = tar_utils.compress_uploadfiles_to_tar_gz(new_activity_data.starting_files)
         truncated_act_name = new_activity_data.name.strip()[:MAX_ACTIVITY_NAME_LEN_FOR_TAR]
@@ -161,21 +180,6 @@ class ActivitiesRepository(BaseRepository):
     def update_activity(
         self, course_id: int, activity: Activity, new_activity_data: ActivityUpdateRequestDTO
     ) -> Activity:
-        if new_activity_data.starting_files:
-            compressed_rplfile_bytes = tar_utils.compress_uploadfiles_to_tar_gz(
-                new_activity_data.starting_files
-            )
-            if new_activity_data.name:
-                truncated_act_name = new_activity_data.name.strip()[:MAX_ACTIVITY_NAME_LEN_FOR_TAR]
-            else:
-                truncated_act_name = activity.name.strip()[:MAX_ACTIVITY_NAME_LEN_FOR_TAR]
-            self.rplfiles_repo.update_rplfile(
-                rplfile_id=activity.starting_rplfile_id,
-                file_name=f"{datetime.today().strftime('%Y-%m-%d')}__{course_id}__ACT__{truncated_act_name}.tar.gz",
-                file_type=aux_models.RPLFileType.GZIP,
-                data=compressed_rplfile_bytes,
-            )
-
         for field, new_value in new_activity_data:
             if new_value is not None:
                 if field == "language":
@@ -184,8 +188,19 @@ class ActivitiesRepository(BaseRepository):
                     continue
                 else:
                     setattr(activity, field, new_value)
-
         activity.last_updated = datetime.now(timezone.utc)
+        # Saving the files commits, so the database has to accept the other fields first. Otherwise an
+        # edit that it refuses would still replace the files.
+        self.db_session.flush()
+
+        if new_activity_data.starting_files:
+            truncated_act_name = activity.name.strip()[:MAX_ACTIVITY_NAME_LEN_FOR_TAR]
+            self.rplfiles_repo.update_rplfile(
+                rplfile_id=activity.starting_rplfile_id,
+                file_name=f"{datetime.today().strftime('%Y-%m-%d')}__{course_id}__ACT__{truncated_act_name}.tar.gz",
+                file_type=aux_models.RPLFileType.GZIP,
+                data=tar_utils.compress_uploadfiles_to_tar_gz(new_activity_data.starting_files),
+            )
 
         self.db_session.commit()
         self.db_session.refresh(activity)

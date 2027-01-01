@@ -1,5 +1,6 @@
 from datetime import timedelta
 from fastapi.testclient import TestClient
+import pytest
 from fastapi import status
 from sqlalchemy.orm import Session
 import logging
@@ -260,6 +261,33 @@ def test_create_activity_as_teacher_success(
     assert response_data["deleted"] is False
     assert response_data["points"] == int(form_data["points"])
     assert response_data["starting_rplfile_id"] is not None
+
+
+def test_an_activity_without_description_does_not_break_the_course(
+    activities_api_client: TestClient,
+    example_category: ActivityCategory,
+    examples_of_starting_files_raw_data: ExamplesOfStartingFilesRawData,
+    admin_auth_headers,
+):
+    course_url = f"/api/v3/courses/{example_category.course_id}"
+    created = activities_api_client.post(
+        f"{course_url}/activities",
+        headers=admin_auth_headers,
+        data={"name": "test", "points": 2, "language": "python", "category_id": example_category.id},
+        files=examples_of_starting_files_raw_data["python"],
+    )
+    assert created.status_code == status.HTTP_201_CREATED
+    assert created.json()["description"] == ""
+
+    response = activities_api_client.get(f"{course_url}/activities", headers=admin_auth_headers)
+    assert response.status_code == status.HTTP_200_OK
+    assert created.json()["id"] in [activity["id"] for activity in response.json()]
+
+    category = activities_api_client.post(
+        f"{course_url}/activityCategories", headers=admin_auth_headers, json={"name": "no description"}
+    )
+    assert category.status_code == status.HTTP_201_CREATED
+    assert category.json()["description"] == ""
 
 
 def test_create_activity_as_student_forbidden(
@@ -742,3 +770,147 @@ def test_update_unit_tests_for_activity_that_didnt_have_any_returns_not_found(
         json=data,
     )
     assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+def test_an_inactive_activity_is_not_found_for_students(
+    activities_api_client: TestClient,
+    example_inactive_activity: Activity,
+    example_submission_raw_data,
+    regular_auth_headers,
+    admin_auth_headers,
+):
+    url = f"/api/v3/courses/1/activities/{example_inactive_activity.id}"
+    files_url = f"/api/v3/courses/1/extractedRPLFileForStudent/{example_inactive_activity.starting_rplfile_id}"
+    assert activities_api_client.get(url, headers=regular_auth_headers).status_code == 404
+    assert activities_api_client.get(files_url, headers=regular_auth_headers).status_code == 404
+    submitted = activities_api_client.post(
+        f"{url}/submissions", files=example_submission_raw_data, headers=regular_auth_headers
+    )
+    assert submitted.status_code == 404
+    assert activities_api_client.get(url, headers=admin_auth_headers).status_code == 200
+    assert activities_api_client.get(files_url, headers=admin_auth_headers).status_code == 200
+
+
+def test_delete_unit_tests(
+    activities_api_client: TestClient,
+    activities_api_dbsession,
+    example_activity: Activity,
+    example_submission: ActivitySubmission,
+    regular_auth_headers,
+    admin_auth_headers,
+):
+    url = f"/api/v3/courses/1/activities/{example_activity.id}/unittests"
+    rplfile_id = example_activity.unit_test_suite.test_rplfile_id
+    assert activities_api_client.delete(url, headers=regular_auth_headers).status_code == 403
+
+    response = activities_api_client.delete(url, headers=admin_auth_headers)
+    assert response.status_code == 200
+    assert response.json()["activity_unit_tests_content"] == ""
+    assert response.json()["is_io_tested"] is True
+    assert activities_api_dbsession.get(RPLFile, rplfile_id) is None
+    assert activities_api_client.delete(url, headers=admin_auth_headers).status_code == 404
+
+    # Past submissions can still be read, and tests added again.
+    past = activities_api_client.get(
+        f"/api/v3/courses/1/activities/{example_activity.id}/submissions", headers=regular_auth_headers
+    )
+    assert past.status_code == 200
+    again = activities_api_client.post(url, json={"unit_tests_code": "// new"}, headers=admin_auth_headers)
+    assert again.status_code == 201
+    assert again.json()["activity_unit_tests_content"] == "// new"
+
+
+@pytest.mark.parametrize("category", ["from another course", "missing"])
+def test_cannot_move_an_activity_to_a_category_outside_the_course(
+    activities_api_client: TestClient,
+    activities_api_dbsession,
+    example_activity: Activity,
+    example_category_from_another_course: ActivityCategory,
+    admin_auth_headers,
+    category,
+):
+    old_category_id = example_activity.category_id
+    category_id = example_category_from_another_course.id if category == "from another course" else 99999
+    assert example_category_from_another_course.course_id != example_activity.course_id
+
+    response = activities_api_client.patch(
+        f"/api/v3/courses/{example_activity.course_id}/activities/{example_activity.id}",
+        headers=admin_auth_headers,
+        data={"category_id": category_id},
+    )
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json()["detail"] == "Category not found"
+    activities_api_dbsession.refresh(example_activity)
+    assert example_activity.category_id == old_category_id
+
+
+def test_can_move_an_activity_to_another_category_of_the_course(
+    activities_api_client: TestClient,
+    example_activity: Activity,
+    example_inactive_category: ActivityCategory,
+    admin_auth_headers,
+):
+    response = activities_api_client.patch(
+        f"/api/v3/courses/{example_activity.course_id}/activities/{example_activity.id}",
+        headers=admin_auth_headers,
+        data={"category_id": example_inactive_category.id},
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["category_id"] == example_inactive_category.id
+
+
+# ==============================================================================
+
+
+def test_an_edit_can_empty_the_statement_and_the_flags(
+    activities_api_client: TestClient, example_activity: Activity, admin_auth_headers
+):
+    url = f"/api/v3/courses/{example_activity.course_id}/activities/{example_activity.id}"
+    activities_api_client.patch(url, headers=admin_auth_headers, data={"compilation_flags": "-Wall"})
+    response = activities_api_client.patch(
+        url, headers=admin_auth_headers, data={"description": "", "compilation_flags": ""}
+    )
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["description"] == ""
+    assert response.json()["compilation_flags"] == ""
+
+
+def test_creating_an_activity_with_a_taken_name_is_refused(
+    activities_api_client: TestClient,
+    example_activity: Activity,
+    examples_of_starting_files_raw_data: ExamplesOfStartingFilesRawData,
+    admin_auth_headers,
+):
+    response = activities_api_client.post(
+        f"/api/v3/courses/{example_activity.course_id}/activities",
+        headers=admin_auth_headers,
+        data={
+            "category_id": example_activity.category_id,
+            "name": example_activity.name,
+            "language": "c",
+            "points": 5,
+        },
+        files=examples_of_starting_files_raw_data["c"],
+    )
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.json()["detail"] == "Activity already exists with this name in this category"
+
+
+def test_unit_tests_left_empty_can_be_written_again(
+    activities_api_client: TestClient, example_activity: Activity, admin_auth_headers
+):
+    url = f"/api/v3/courses/{example_activity.course_id}/activities/{example_activity.id}/unittests"
+    for method, code, expected in (
+        ("POST", "first", status.HTTP_201_CREATED),
+        ("PUT", "", status.HTTP_200_OK),
+        ("POST", "again", status.HTTP_201_CREATED),
+        ("POST", "replaced", status.HTTP_409_CONFLICT),
+    ):
+        response = activities_api_client.request(
+            method, url, headers=admin_auth_headers, json={"unit_tests_code": code}
+        )
+        assert response.status_code == expected, (method, code)
+        if expected != status.HTTP_409_CONFLICT:
+            assert response.json()["activity_unit_tests_content"] == code

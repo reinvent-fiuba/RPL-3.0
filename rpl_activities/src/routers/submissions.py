@@ -1,5 +1,6 @@
 from typing import List, Optional, Union
 from fastapi import APIRouter, Form, status
+from fastapi.responses import StreamingResponse
 from rpl_activities.src.deps.auth import (
     CurrentCourseUserDependency,
     CurrentMainUserDependency,
@@ -16,6 +17,7 @@ from rpl_activities.src.dtos.submission_dtos import (
     UpdateSubmissionStatusRequestDTO,
     TestsExecutionLogDTO,
     SubmissionWithMetadataOnlyResponseDTO,
+    RequeueStuckSubmissionsResponseDTO,
 )
 from rpl_activities.src.services.submissions import SubmissionsService
 
@@ -87,6 +89,20 @@ def get_all_final_submissions_from_activity(
     )
 
 
+@router.get("/courses/{course_id}/submissions/{submission_id}/stream")
+def stream_submission_status(
+    course_id: int,
+    submission_id: int,
+    current_course_user: CurrentCourseUserDependency,
+    db: DBSessionDependency,
+):
+    return StreamingResponse(
+        SubmissionsService(db).stream_submission_status(course_id, submission_id, current_course_user),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.get("/courses/{course_id}/submissions/{submission_id}/result", response_model=SubmissionResultResponseDTO)
 def get_submission_execution_result(
     course_id: int, 
@@ -94,7 +110,7 @@ def get_submission_execution_result(
     current_course_user: CurrentCourseUserDependency, 
     db: DBSessionDependency
 ):
-    return SubmissionsService(db).get_submission_execution_result(submission_id, current_course_user)
+    return SubmissionsService(db).get_submission_execution_result(course_id, submission_id, current_course_user)
 
 
 @router.get(
@@ -124,7 +140,7 @@ def get_all_submissions_results_from_activity_for_student(
     db: DBSessionDependency,
 ):
     return SubmissionsService(db).get_all_submissions_results_from_activity_for_student(
-        activity_id, student_user_id, current_course_user
+        course_id, activity_id, student_user_id, current_course_user
     )
 
 
@@ -156,6 +172,14 @@ def save_tests_execution_log_for_submission(
     return SubmissionsService(db).save_tests_execution_log_for_submission(
         submission_id, new_execution_log_data
     )
+
+
+@router.post("/submissions/requeueStuck", response_model=RequeueStuckSubmissionsResponseDTO)
+def requeue_stuck_submissions(
+    runner_auth: RunnerAuthDependency, db: DBSessionDependency, mq_sender: MQSenderDependency
+):
+    """Called every few minutes by the requeue-stuck-submissions CronJob, with the runner's API key."""
+    return SubmissionsService(db, mq_sender).requeue_stuck_submissions()
 
 
 @router.post(

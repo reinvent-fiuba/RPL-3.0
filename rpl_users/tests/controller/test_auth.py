@@ -38,6 +38,38 @@ def test_create_user_success(users_api_client: TestClient):
 
 
 @pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("username", "juan pérez", "El usuario solo puede tener letras sin acentos"),
+        ("username", "juan perez", "El usuario solo puede tener letras sin acentos"),
+        ("username", "ñandu", "El usuario solo puede tener letras sin acentos"),
+        ("email", "josé@example.com", "El email no puede tener acentos"),
+    ],
+)
+def test_sign_up_says_what_is_wrong_with_the_username_or_email(
+    users_api_client: TestClient, users_api_dbsession: Session, email_handler, field, value, message
+):
+    new_user_data = {
+        "username": "juan_perez-1",
+        "email": "juan@example.com",
+        "password": "12345",
+        "name": "José Ñandú",
+        "surname": "Pérez",
+        "student_id": "107378",
+        "degree": "Ing. Informática",
+        "university": "FIUBA",
+        field: value,
+    }
+
+    response = users_api_client.post("/api/v3/auth/signup", json=new_user_data)
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert message in response.json()["detail"]
+    assert users_api_dbsession.execute(sa.select(User)).all() == []
+    assert email_handler.emails_sent() == []
+
+
+@pytest.mark.parametrize(
     "test_name,missing_field",
     [("missing_username", "username"), ("missing_email", "email"), ("missing_password", "password")],
 )
@@ -89,6 +121,31 @@ def test_create_user_validation_errors(users_api_client: TestClient, test_name, 
 
     result = response.json()
     assert "too_short" or "value_error" in result["detail"][0]["type"]
+
+
+def test_login_unvalidated_email(users_api_client: TestClient, users_api_dbsession: Session):
+    unvalidated = User(
+        name="Unvalidated",
+        surname="User",
+        student_id="99999",
+        username="unvalidatedUser",
+        email="unvalidated@mail.com",
+        password="$2a$10$cQQj.LWxHGB/gaoZwH2ilOAgJabst84IMgJ363F.lmLNjh0D43ZhG",  # "secret"
+        university="FIUBA",
+        degree="Ing. Informatica",
+        email_validated=False,
+        is_admin=False,
+    )
+    users_api_dbsession.add(unvalidated)
+    users_api_dbsession.commit()
+
+    response = users_api_client.post(
+        "/api/v3/auth/login",
+        json={"username_or_email": "unvalidatedUser", "password": "secret"},
+    )
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    assert "Email not validated" in response.json()["detail"]
 
 
 def test_login_wrong_credentials(users_api_client: TestClient, example_users: dict[str, User]):
@@ -188,3 +245,14 @@ def test_course_universities_getter(users_api_client: TestClient):
     expected_universities_names = ["FIUBA"]
     for university in result:
         assert university["name"] in expected_universities_names
+
+
+def test_forgotten_password_answers_the_same_for_an_unknown_email(
+    users_api_client: TestClient, example_users, email_handler
+):
+    known = example_users["regular"].email
+    for email in (known, "nobody@example.com"):
+        response = users_api_client.post("/api/v3/auth/forgotPassword", json={"email": email})
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json() == {"email": email}
+    assert email_handler.emails_sent() == [{"type": "password_reset", "to_address": known}]

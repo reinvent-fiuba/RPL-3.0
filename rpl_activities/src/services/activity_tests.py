@@ -47,9 +47,9 @@ class TestsService:
             course_id=activity.course_id,
             category_id=activity.category_id,
             category_name=activity.category.name,
-            category_description=activity.category.description,
+            category_description=activity.category.description or "",
             name=activity.name,
-            description=activity.description,
+            description=activity.description or "",
             language=aux_models.LanguageWithVersion(activity.language).without_version(),
             is_io_tested=activity.is_io_tested,
             active=activity.active,
@@ -120,12 +120,19 @@ class TestsService:
     ) -> ActivityResponseDTO:
         self._verify_permission_to_manage(current_course_user)
         activity = self._verify_and_get_activity(course_id, activity_id)
+        self.activities_repo.lock(activity)  # two suites would leave the activity without a way to edit them
         unit_test_suite = self.tests_repo.get_unit_test_suite_by_activity_id(activity.id)
-        if unit_test_suite:
+        if unit_test_suite and unit_test_suite.test_rplfile.data.strip():
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT, detail="Unit tests already exists for this activity"
             )
-        self.tests_repo.create_unit_test_suite_for_activity(new_unit_test_data, activity, course_id)
+        if unit_test_suite:
+            # An empty one looks like none in the responses, so clients try to create it again.
+            self.tests_repo.update_unit_test_suite_for_activity(
+                new_unit_test_data, activity, course_id, unit_test_suite
+            )
+        else:
+            self.tests_repo.create_unit_test_suite_for_activity(new_unit_test_data, activity, course_id)
         activity = self.activities_repo.disable_iotest_mode_for_activity(activity)
         return self._build_activity_response_dto(activity)
 
@@ -144,6 +151,20 @@ class TestsService:
         self.tests_repo.update_unit_test_suite_for_activity(
             new_unit_test_data, activity, course_id, unit_test_suite
         )
+        return self._build_activity_response_dto(activity)
+
+    def delete_unit_test_suite_for_activity(
+        self, current_course_user: CurrentCourseUser, course_id: int, activity_id: int
+    ) -> ActivityResponseDTO:
+        self._verify_permission_to_manage(current_course_user)
+        activity = self._verify_and_get_activity(course_id, activity_id)
+        unit_test_suite = self.tests_repo.get_unit_test_suite_by_activity_id(activity.id)
+        if not unit_test_suite:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unit tests not found")
+        # First, so that no submission is graded with a suite that is already gone.
+        activity = self.activities_repo.enable_iotest_mode_for_activity(activity)
+        self.tests_repo.delete_unit_test_suite(unit_test_suite)
+        self.activities_repo.db_session.refresh(activity)
         return self._build_activity_response_dto(activity)
 
     # ====================== MANAGING - ALL TESTS ====================== #

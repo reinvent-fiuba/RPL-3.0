@@ -21,6 +21,21 @@ from .models.activity_submission import ActivitySubmission
 
 UNIT_TEST_RUN_PASS = "PASSED"
 
+# What a program or its tests can print has no limit, but the columns do. MySQL refuses a longer value,
+# so the result was never saved and the submission stayed in PROCESSING.
+MAX_NAME_LENGTH = 255  # VARCHAR(255)
+MAX_OUTPUT_LENGTH = 10_000  # TEXT holds 65,535 bytes, and a character takes up to 4
+
+
+def shorten(text: Optional[str], max_length: int = MAX_OUTPUT_LENGTH) -> Optional[str]:
+    """Cut the middle of a text that is too long: the start and the end usually say what happened."""
+    if text is None or len(text) <= max_length:
+        return text
+    note = "\n[... texto recortado ...]\n" if max_length > MAX_NAME_LENGTH else " [...] "
+    kept = max_length - len(note)
+    end = kept // 4
+    return text[: kept - end] + note + text[-end:]
+
 
 class TestsRepository(BaseRepository):
     def __init__(self, db):
@@ -147,27 +162,32 @@ class TestsRepository(BaseRepository):
         self.db_session.refresh(unit_test_suite)
         return unit_test_suite
 
+    def delete_unit_test_suite(self, unit_test_suite: UnitTestSuite) -> None:
+        rplfile_id = unit_test_suite.test_rplfile_id
+        self.db_session.delete(unit_test_suite)
+        self.db_session.commit()
+        self.rplfiles_repo.delete_rplfiles([rplfile_id])
+
     # ==============================================================================
 
     def save_tests_execution_log_for_submission(
         self, new_execution_log_data: TestsExecutionLogDTO, submission: ActivitySubmission
     ) -> tuple[TestsExecutionLog, ActivitySubmission]:
+        """Doesn't commit, like the two below: a result is saved whole, together with the final status."""
         test_execution_log = TestsExecutionLog(
             activity_submission_id=submission.id,
             success=(
                 new_execution_log_data.tests_execution_result_status
                 == aux_models.TestsExecutionResultStatus.SUCCESS
             ),
-            exit_message=new_execution_log_data.tests_execution_exit_message,
-            stderr=new_execution_log_data.tests_execution_stderr,
-            stdout=new_execution_log_data.tests_execution_stdout,
+            exit_message=shorten(new_execution_log_data.tests_execution_exit_message, MAX_NAME_LENGTH),
+            stderr=shorten(new_execution_log_data.tests_execution_stderr),
+            stdout=shorten(new_execution_log_data.tests_execution_stdout),
             date_created=datetime.now(timezone.utc),
             last_updated=datetime.now(timezone.utc),
         )
         self.db_session.add(test_execution_log)
-        self.db_session.commit()
-        self.db_session.refresh(test_execution_log)
-        self.db_session.refresh(submission)
+        self.db_session.flush()
         return test_execution_log, submission
 
     def __check_if_all_io_tests_passed(self, io_tests: list[IOTest], io_test_runs: list[IOTestRun]) -> bool:
@@ -191,13 +211,15 @@ class TestsRepository(BaseRepository):
                 test_name=io_test.name,
                 test_in=io_test.test_in,
                 expected_output=io_test.test_out,
-                run_output=student_output,
+                # A correct output fits, because the expected one is in a column of the same size. Shortened,
+                # it would no longer be equal and a correct solution would fail.
+                run_output=student_output if student_output == io_test.test_out else shorten(student_output),
                 date_created=datetime.now(timezone.utc),
             )
             io_test_runs.append(io_test_run)
 
         self.db_session.add_all(io_test_runs)
-        self.db_session.commit()
+        self.db_session.flush()
         return self.__check_if_all_io_tests_passed(io_tests, io_test_runs)
 
     def save_unit_test_runs_from_exec_log_and_check_if_all_passed(
@@ -211,14 +233,14 @@ class TestsRepository(BaseRepository):
         for single_test_report in suite_summary.single_test_reports:
             unit_test_run = UnitTestRun(
                 tests_execution_log_id=test_execution_log_id,
-                test_name=single_test_report.name,
+                test_name=shorten(single_test_report.name, MAX_NAME_LENGTH),
                 passed=(single_test_report.status == UNIT_TEST_RUN_PASS),
-                error_messages=single_test_report.messages or "",
+                error_messages=shorten(single_test_report.messages or ""),
                 date_created=datetime.now(timezone.utc),
             )
             unit_test_runs.append(unit_test_run)
         self.db_session.add_all(unit_test_runs)
-        self.db_session.commit()
+        self.db_session.flush()
 
         passed_all_tests = suite_summary.amount_failed == 0 and suite_summary.amount_errored == 0
         return passed_all_tests

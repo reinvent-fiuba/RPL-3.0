@@ -19,6 +19,10 @@ from rpl_activities.src.repositories.rpl_files import RPLFilesRepository
 from rpl_activities.src.deps import tar_utils
 from .models.activity_submission import ActivitySubmission
 
+# How the web app shows each starting file. In the other modes, "read_write" and "write_cant_delete"
+# (which can't be deleted), the student's version counts.
+FILES_STUDENTS_CANT_EDIT = ("read", "hidden")
+
 
 class SubmissionsRepository(BaseRepository):
     def __init__(self, db):
@@ -141,6 +145,12 @@ class SubmissionsRepository(BaseRepository):
             return "", ""
         return (submission.tests_execution_log.stdout or "", submission.tests_execution_log.stderr or "")
 
+    def get_status(self, submission_id: int) -> aux_models.SubmissionStatus | None:
+        """Only the status, for the live stream: it asks twice a second for every waiting student."""
+        return self.db_session.execute(
+            sa.select(ActivitySubmission.status).where(ActivitySubmission.id == submission_id)
+        ).scalar_one_or_none()
+
     def get_by_id(self, submission_id: int) -> ActivitySubmission | None:
         return (
             self.db_session.execute(
@@ -150,24 +160,52 @@ class SubmissionsRepository(BaseRepository):
             .one_or_none()
         )
 
+    def lock_by_id(self, submission_id: int, skip_locked: bool = False) -> ActivitySubmission | None:
+        """The submission as it is now, and nobody else can lock or change it until the next commit or
+        rollback. With `skip_locked`, None if someone else has it. (SQLite ignores the lock.)"""
+        return (
+            self.db_session.execute(
+                sa.select(ActivitySubmission)
+                .where(ActivitySubmission.id == submission_id)
+                .with_for_update(skip_locked=skip_locked, of=ActivitySubmission)
+                .execution_options(populate_existing=True)
+            )
+            .scalars()
+            .one_or_none()
+        )
+
+    def lock_all_of_author(self, submission: ActivitySubmission) -> None:
+        """Other requests that lock this student's submissions to the same activity wait until the next commit
+        or rollback, and what is read from now on includes what the previous one saved."""
+        first_id = self.db_session.execute(
+            sa.select(sa.func.min(ActivitySubmission.id)).where(
+                ActivitySubmission.activity_id == submission.activity_id,
+                ActivitySubmission.user_id == submission.user_id,
+            )
+        ).scalar_one()
+        self.db_session.commit()
+        self.lock_by_id(first_id)
+
     def __get_verified_submission_files_to_compress(
         self, extracted_starting_files: tar_utils.ExtractedFilesDict, submission_uploadfiles: list[UploadFile]
     ) -> dict[str, bytes]:
         starting_files_metadata = extracted_starting_files.get("files_metadata")
         if not starting_files_metadata:
-            return tar_utils.compress_uploadfiles_to_tar_gz(submission_uploadfiles)
-        starting_files_metadata: dict[str, str] = json.loads(starting_files_metadata)
+            # No per-file permissions to apply: keep the student's files as they are. (This used to
+            # return them already compressed, which the caller then failed to compress again.)
+            return tar_utils.get_raw_files_from_uploadfiles(submission_uploadfiles)
+        starting_files_metadata: dict[str, dict[str, str]] = json.loads(starting_files_metadata)
         files_to_compress = {}
         for uploadfile in submission_uploadfiles:
-            if uploadfile.filename in starting_files_metadata.keys():
-                if starting_files_metadata[uploadfile.filename]["display"] == "read_write":
-                    files_to_compress[uploadfile.filename] = uploadfile.file.read()
-                else:
-                    files_to_compress[uploadfile.filename] = extracted_starting_files[
-                        uploadfile.filename
-                    ].encode()
-            else:
-                files_to_compress[uploadfile.filename] = uploadfile.file.read()
+            name = uploadfile.filename
+            # The metadata can still name a file that the teacher deleted.
+            is_the_teachers = name in extracted_starting_files and (
+                name == tar_utils.METADATA_FILENAME
+                or starting_files_metadata.get(name, {}).get("display") in FILES_STUDENTS_CANT_EDIT
+            )
+            files_to_compress[name] = (
+                extracted_starting_files[name].encode() if is_the_teachers else uploadfile.file.read()
+            )
 
         for starting_file_name, starting_file_content in extracted_starting_files.items():
             if starting_file_name not in files_to_compress.keys():
@@ -206,9 +244,14 @@ class SubmissionsRepository(BaseRepository):
         return submission
 
     def update_submission_status(
-        self, submission: ActivitySubmission, new_status: aux_models.SubmissionStatus
+        self,
+        submission: ActivitySubmission,
+        new_status: aux_models.SubmissionStatus,
+        ai_hint: str | None = None,
     ) -> ActivitySubmission:
         submission.status = new_status
+        if ai_hint is not None:
+            submission.ai_hint = ai_hint
         submission.last_updated = datetime.now(timezone.utc)
         self.db_session.commit()
         self.db_session.refresh(submission)
@@ -231,6 +274,9 @@ class SubmissionsRepository(BaseRepository):
                     ActivitySubmission.user_id == current_course_user.user_id,
                     ActivitySubmission.is_final_solution == True,
                 )
+                # Old data may hold more than one.
+                .order_by(ActivitySubmission.id.desc())
+                .limit(1)
             )
             .scalars()
             .one_or_none()
@@ -261,14 +307,24 @@ class SubmissionsRepository(BaseRepository):
             .all()
         )
 
-    def get_all_pending_and_stuck_submissions(self) -> list[ActivitySubmission]:
-        return (
+    def get_stuck_submission_ids(self, untouched_since: datetime, created_since: datetime) -> list[int]:
+        """Unfinished submissions whose status hasn't changed since `untouched_since`, created after
+        `created_since`. The lower bound keeps out the thousands of rows stuck since 2020."""
+        return list(
             self.db_session.execute(
-                sa.select(ActivitySubmission).where(
+                sa.select(ActivitySubmission.id)
+                .where(
                     ActivitySubmission.status.in_(
-                        [aux_models.SubmissionStatus.PENDING, aux_models.SubmissionStatus.PROCESSING]
-                    )
+                        [
+                            aux_models.SubmissionStatus.PENDING,
+                            aux_models.SubmissionStatus.ENQUEUED,
+                            aux_models.SubmissionStatus.PROCESSING,
+                        ]
+                    ),
+                    ActivitySubmission.last_updated < untouched_since,
+                    ActivitySubmission.date_created >= created_since,
                 )
+                .order_by(ActivitySubmission.id)
             )
             .scalars()
             .all()

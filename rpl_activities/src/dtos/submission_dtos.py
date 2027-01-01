@@ -17,7 +17,8 @@ class SubmissionCreationRequestDTO(BaseModel):
 
 
 class AllFinalSubmissionsResponseDTO(BaseModel):
-    submission_rplfile_ids: List[int]
+    submission_rplfile_ids: List[int]  # the current user's come first
+    own_submission_rplfile_ids: List[int] = []  # old data may hold more than one
 
 
 class IOTestRunResultDTO(BaseModel):
@@ -51,6 +52,7 @@ class SubmissionResultResponseDTO(BaseModel):
     submission_status: aux_models.SubmissionStatus
     is_final_solution: bool
     submission_date: datetime
+    ai_hint: Optional[str] = None
     exit_message: Optional[str] = None
     stderr: str = ""
     stdout: str = ""
@@ -75,33 +77,19 @@ class SubmissionResponseDTO(BaseModel):
     compilation_flags: str = ""
     activity_unit_tests_content: str = ""
     activity_io_tests_input: List[str] = []
+    # Lets the runner skip a submission that was already graded (a redelivered or re-sent job).
+    status: Optional[aux_models.SubmissionStatus] = None
 
 
 class UpdateSubmissionStatusRequestDTO(BaseModel):
     status: aux_models.SubmissionStatus
 
 
-class SingleUnitTestRunReportDTO(BaseModel):
-    name: str
-    status: str
-    messages: Optional[str] = None
-
-
-class UnitTestSuiteRunsSummaryDTO(BaseModel):
-    amount_passed: int
-    amount_failed: int
-    amount_errored: int
-    single_test_reports: List[SingleUnitTestRunReportDTO]
-
-
-class TestsExecutionLogDTO(BaseModel):
-    tests_execution_result_status: aux_models.TestsExecutionResultStatus
-    tests_execution_stage: str
-    tests_execution_exit_message: str
-    tests_execution_stderr: str
-    tests_execution_stdout: str
-    all_student_only_outputs_from_iotests_runs: Optional[list[str]] = []
-    unit_test_suite_result_summary: Optional[UnitTestSuiteRunsSummaryDTO] = None
+from shared.dtos import (
+    SingleUnitTestRunReportDTO,
+    UnitTestSuiteRunsSummaryDTO,
+    TestsExecutionLogDTO
+)
 
 
 # ==============================================================================
@@ -118,3 +106,10 @@ class SubmissionWithMetadataOnlyResponseDTO(BaseModel):
     activity_starting_rplfile_id: int
     activity_language: aux_models.LanguageWithVersion
     is_io_tested: bool
+    ai_hint: Optional[str] = None
+
+
+class RequeueStuckSubmissionsResponseDTO(BaseModel):
+    requeued: List[int] = []
+    given_up: List[int] = []
+    skipped_reason: Optional[str] = None
